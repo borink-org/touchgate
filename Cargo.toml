@@ -17,12 +17,6 @@ serde_json = "1.0.151"
 # Edits manifests without losing their formatting or comments.
 toml_edit = "0.25.15"
 
-[features]
-# `touchgate deck describe` and `touchgate deck run`, which report the
-# release of the checkout to deck and run its actions. Left out of the
-# binaries that CI builds.
-deck = []
-
 [lints.rust]
 missing_docs = "deny"
 

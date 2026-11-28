@@ -7,11 +7,10 @@
 mod actions;
 mod approval;
 mod changelog;
-#[cfg(feature = "deck")]
-mod deck;
 mod github;
 mod project;
 mod python;
+mod status;
 mod version;
 mod workspace;
 
@@ -38,6 +37,7 @@ usage:
   touchgate check-entry <base revision>
   touchgate notes [<version>]
   touchgate approve [<commit>] [--key <private key>] [--no-start]
+  touchgate status --json
   touchgate verify [--repo <dir>] [--approval <file>] [--branch <ref>]
                    [--repository <owner/name>] [--key <public key>]
                    [--workflow-commit <hash>] [--max-age <15m | 1h | 7d>]
@@ -49,11 +49,7 @@ usage:
 In a release run of GitHub Actions, the release commands read the approval
 from the run's `approval` input. verify takes --branch and --repository from
 the run, --key from TOUCHGATE_KEY and --workflow-commit from
-GITHUB_WORKFLOW_SHA.
-
-A build with `--features deck` also answers `touchgate deck describe` and
-`touchgate deck run <item> <action>`, which report the release of the
-checkout to deck and run its actions.";
+GITHUB_WORKFLOW_SHA.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -68,10 +64,7 @@ fn main() -> ExitCode {
         ["verify", rest @ ..] => verify(rest),
         ["publish", rest @ ..] => publish(rest),
         ["approve", rest @ ..] => approve(rest),
-        #[cfg(feature = "deck")]
-        ["deck", "describe"] => deck::describe(),
-        #[cfg(feature = "deck")]
-        ["deck", "run", item, action] => deck::run(item, action),
+        ["status", "--json"] => status::print_status_json(),
         ["github-release", "--commit", commit, files @ ..] => github_release(commit, files),
         ["github-release", files @ ..] => github_release_of_run(files),
         ["wait-for-checks", rest @ ..] => wait_for_checks(rest),
