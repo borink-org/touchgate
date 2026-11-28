@@ -293,6 +293,17 @@ pub fn unreleased_entries(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Returns the non-blank lines under `## Unreleased`, with their subsection
+/// headings, as [`unreleased_entries`] reads any text.
+pub fn unreleased_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .skip_while(|line| *line != "## Unreleased")
+        .skip(1)
+        .take_while(|line| !line.starts_with("## "))
+        .filter(|line| !line.trim().is_empty())
+        .collect()
+}
+
 /// Splits the body of a section into the text before its first `###`
 /// heading and the text under each `###` heading, without the blank lines
 /// around each.

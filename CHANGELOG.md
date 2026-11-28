@@ -4,7 +4,7 @@
 
 ### Added
 
-- `touchgate deck describe` and `touchgate deck run`, in a build with `--features deck`, which make touchgate a plugin of deck. `describe` prints, as JSON, where the release of the checkout is: entries to prepare, a version that waits for your approval, or a released version. A version that waits says it waits for `permission`. `run release prepare` asks for a version and prepares it as `touchgate prepare` does, and `run release approve` runs `touchgate approve`. The binaries that CI builds leave them out.
+- `touchgate status --json`, which fetches the default branch and prints, as JSON, where its release is: the lines under `## Unreleased`, the newest version with its date, whether it is released and whether its date admits an approval now, and the commits of the default branch and of `publish`.
 
 ## 0.3.0 - 2026-11-14
 
