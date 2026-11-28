@@ -129,14 +129,20 @@ fn release_item(repository: &Repository, position: &ReleasePosition) -> Value {
         ),
         ReleasePosition::Released(version) => (format!("{version} is released"), "passed", vec![]),
     };
-    json!({
+    let mut item = json!({
         "id": RELEASE_ITEM,
         "title": repository.name,
         "link": format!("https://github.com/{}", repository.name),
         "status": status,
         "tone": tone,
         "actions": actions,
-    })
+    });
+    // A prepared release waits for an approval, which deck passes on to the
+    // terminal.
+    if let ReleasePosition::Prepared(_) = position {
+        item["waiting_for"] = json!("permission");
+    }
+    item
 }
 
 fn action(id: &str, label: &str) -> Value {
@@ -196,11 +202,13 @@ mod tests {
                 "link": "https://github.com/o/r",
                 "status": "0.3.0 waits for your approval",
                 "tone": "waiting",
+                "waiting_for": "permission",
                 "actions": [{ "id": "approve", "key": "enter", "label": "approve with the security key" }],
             })
         );
         let unreleased = located(ReleasePosition::Unreleased);
         assert_eq!(unreleased["items"][0]["actions"][0]["id"], "prepare");
+        assert_eq!(unreleased["items"][0].get("waiting_for"), None);
         let released = located(ReleasePosition::Released(version));
         assert_eq!(released["items"][0]["tone"], "passed");
         assert_eq!(released["items"][0]["actions"], json!([]));
