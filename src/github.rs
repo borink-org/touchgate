@@ -22,7 +22,7 @@ pub enum Preparation {
 
 impl Preparation {
     /// Returns the message of the commit that prepares the release.
-    fn commit_message(self, version: &Version) -> String {
+    pub fn commit_message(self, version: &Version) -> String {
         match self {
             Self::New => format!("Prepare the {version} release."),
             Self::Again => format!("Prepare the {version} release again."),

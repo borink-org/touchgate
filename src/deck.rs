@@ -1,6 +1,6 @@
 //! `touchgate deck describe` and `touchgate deck run`, in a build with
 //! `--features deck`. They report the release of the checkout to deck, and
-//! run the command that the release waits for.
+//! run the commands that the release waits for.
 //!
 //! `describe` prints one JSON document: a title, the seconds after which to
 //! ask again, and one item with an ID, a title, a link, a status, a tone and
@@ -8,7 +8,7 @@
 //! prints no items.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::{Value, json};
@@ -20,8 +20,9 @@ use crate::version::Version;
 /// The ID of the one item, the release of the checkout.
 const RELEASE_ITEM: &str = "release";
 
-/// The ID of the action that prepares a release, as `touchgate prepare`.
-const PREPARE_ACTION: &str = "prepare";
+/// The ID of the action that prepares a release, pushes it to the default
+/// branch and approves it.
+const RELEASE_ACTION: &str = "release";
 
 /// The ID of the action that approves a release, as `touchgate approve`.
 const APPROVE_ACTION: &str = "approve";
@@ -51,7 +52,7 @@ pub fn describe() -> Result<(), Vec<String>> {
 /// Runs the action `action` of the item `item`, which deck asks for.
 pub fn run(item: &str, action: &str) -> Result<(), Vec<String>> {
     match (item, action) {
-        (RELEASE_ITEM, PREPARE_ACTION) => prepare_asked_version(),
+        (RELEASE_ITEM, RELEASE_ACTION) => release_asked_version(),
         (RELEASE_ITEM, APPROVE_ACTION) => crate::approve(&[]),
         _ => Err(vec![format!("touchgate has no action {action} on {item}")]),
     }
@@ -120,7 +121,7 @@ fn release_item(repository: &Repository, position: &ReleasePosition) -> Value {
         ReleasePosition::Unreleased => (
             "entries under ## Unreleased, to prepare".to_owned(),
             "plain",
-            vec![action(PREPARE_ACTION, "prepare a version")],
+            vec![action(RELEASE_ACTION, "prepare, push and approve")],
         ),
         ReleasePosition::Prepared(version) => (
             format!("{version} waits for your approval"),
@@ -149,22 +150,90 @@ fn action(id: &str, label: &str) -> Value {
     json!({ "id": id, "key": "enter", "label": label })
 }
 
-/// Asks for the version to prepare on the terminal, and prepares it in the
-/// checkout as `touchgate prepare` does.
-fn prepare_asked_version() -> Result<(), Vec<String>> {
-    eprint!("The version to prepare, such as 0.4.0: ");
+/// Releases the default branch as origin has it: asks for the version,
+/// prepares it in a temporary worktree as `touchgate prepare` does, commits
+/// that, pushes it to the default branch, and approves it as `touchgate
+/// approve` does. The checkout stays as it is.
+fn release_asked_version() -> Result<(), Vec<String>> {
+    let repository = Repository::of_checkout().map_err(|error| vec![error])?;
+    let default = &repository.default_branch;
+    let tracking = crate::fetch_release_refs(&repository)?;
+    let worktree = Worktree::of(&tracking)?;
+    let checkout = std::env::current_dir().map_err(|error| vec![error.to_string()])?;
+    // prepare and approve work on the working directory.
+    std::env::set_current_dir(&worktree.path).map_err(|error| vec![error.to_string()])?;
+    let result = (|| {
+        let current = crate::check()?;
+        let version = ask_version(&current)?;
+        crate::prepare(&version.to_string(), &[])?;
+        let preparation = if version == current {
+            github::Preparation::Again
+        } else {
+            github::Preparation::New
+        };
+        crate::run(
+            Command::new("git")
+                .args(["commit", "--quiet", "--all", "--message"])
+                .arg(preparation.commit_message(&version)),
+        )?;
+        crate::run(Command::new("git").args([
+            "push",
+            "--quiet",
+            "origin",
+            &format!("HEAD:refs/heads/{default}"),
+        ]))?;
+        eprintln!("Pushed the {version} release to {default}.");
+        crate::approve(&[])
+    })();
+    let _ = std::env::set_current_dir(&checkout);
+    result
+}
+
+/// Asks on the terminal for the version to release after `current`.
+fn ask_version(current: &Version) -> Result<Version, Vec<String>> {
+    eprint!("The project is at {current}. The version to release: ");
     let _ = std::io::stderr().flush();
     let mut version = String::new();
     std::io::stdin()
         .read_line(&mut version)
         .map_err(|error| vec![format!("reading the version: {error}")])?;
-    let version = version.trim();
-    if version.is_empty() {
-        return Err(vec!["no version given".to_owned()]);
+    match version.trim() {
+        "" => Err(vec!["no version given".to_owned()]),
+        version => Version::parse(version).map_err(|error| vec![error]),
     }
-    crate::prepare(version, &[])?;
-    eprintln!("Prepared {version}. Commit it and push it to the default branch.");
-    Ok(())
+}
+
+/// A temporary worktree, detached at a commit, which dropping removes.
+struct Worktree {
+    /// The folder that holds the worktree, which dropping deletes.
+    dir: PathBuf,
+    /// The worktree itself.
+    path: PathBuf,
+}
+
+impl Worktree {
+    /// Adds a worktree of `revision` in a new temporary folder.
+    fn of(revision: &str) -> Result<Self, Vec<String>> {
+        let dir = crate::approval::private_temp_dir().map_err(|error| vec![error])?;
+        let path = dir.join("checkout");
+        crate::run(
+            Command::new("git")
+                .args(["worktree", "add", "--quiet", "--detach"])
+                .arg(&path)
+                .arg(revision),
+        )?;
+        Ok(Self { dir, path })
+    }
+}
+
+impl Drop for Worktree {
+    fn drop(&mut self) {
+        let _ = Command::new("git")
+            .args(["worktree", "remove", "--force"])
+            .arg(&self.path)
+            .output();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 #[cfg(test)]
@@ -207,7 +276,7 @@ mod tests {
             })
         );
         let unreleased = located(ReleasePosition::Unreleased);
-        assert_eq!(unreleased["items"][0]["actions"][0]["id"], "prepare");
+        assert_eq!(unreleased["items"][0]["actions"][0]["id"], "release");
         assert_eq!(unreleased["items"][0].get("waiting_for"), None);
         let released = located(ReleasePosition::Released(version));
         assert_eq!(released["items"][0]["tone"], "passed");
