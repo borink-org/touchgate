@@ -7,6 +7,8 @@
 mod actions;
 mod approval;
 mod changelog;
+#[cfg(feature = "deck")]
+mod deck;
 mod github;
 mod project;
 mod python;
@@ -47,7 +49,11 @@ usage:
 In a release run of GitHub Actions, the release commands read the approval
 from the run's `approval` input. verify takes --branch and --repository from
 the run, --key from TOUCHGATE_KEY and --workflow-commit from
-GITHUB_WORKFLOW_SHA.";
+GITHUB_WORKFLOW_SHA.
+
+A build with `--features deck` also answers `touchgate deck describe` and
+`touchgate deck run <item> <action>`, which report the release of the
+checkout to deck and run its actions.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -62,6 +68,10 @@ fn main() -> ExitCode {
         ["verify", rest @ ..] => verify(rest),
         ["publish", rest @ ..] => publish(rest),
         ["approve", rest @ ..] => approve(rest),
+        #[cfg(feature = "deck")]
+        ["deck", "describe"] => deck::describe(),
+        #[cfg(feature = "deck")]
+        ["deck", "run", item, action] => deck::run(item, action),
         ["github-release", "--commit", commit, files @ ..] => github_release(commit, files),
         ["github-release", files @ ..] => github_release_of_run(files),
         ["wait-for-checks", rest @ ..] => wait_for_checks(rest),
@@ -455,18 +465,7 @@ fn approve(args: &[&str]) -> Result<(), Vec<String>> {
     }
 
     let repository = github::Repository::of_checkout().map_err(|error| vec![error])?;
-    let default = &repository.default_branch;
-    let tracking = format!("refs/remotes/origin/{default}");
-    // The release is to run from publish as it is now; a change to it after
-    // this stops the release until it is approved again.
-    run(Command::new("git").args([
-        "fetch",
-        "--quiet",
-        "--tags",
-        "origin",
-        &format!("+refs/heads/{default}:{tracking}"),
-        "+refs/heads/publish:refs/remotes/origin/publish",
-    ]))?;
+    let tracking = fetch_release_refs(&repository)?;
     let commit = run(Command::new("git").args([
         "rev-parse",
         "--verify",
@@ -509,6 +508,24 @@ fn approve(args: &[&str]) -> Result<(), Vec<String>> {
         print!("{}", signed.text());
         Ok(())
     }
+}
+
+/// Fetches the default branch of `repository`, its tags and `publish` from
+/// origin, and returns the ref that tracks the default branch.
+fn fetch_release_refs(repository: &github::Repository) -> Result<String, Vec<String>> {
+    let default = &repository.default_branch;
+    let tracking = format!("refs/remotes/origin/{default}");
+    // The release is to run from publish as it is now; a change to it after
+    // this stops the release until it is approved again.
+    run(Command::new("git").args([
+        "fetch",
+        "--quiet",
+        "--tags",
+        "origin",
+        &format!("+refs/heads/{default}:{tracking}"),
+        "+refs/heads/publish:refs/remotes/origin/publish",
+    ]))?;
+    Ok(tracking)
 }
 
 /// Shows on standard error the commits that `commit` adds to the release
