@@ -34,7 +34,7 @@ const APPROVAL_ASSET: &str = "touchgate-approval.txt";
 const USAGE: &str = "\
 usage:
   touchgate check [--build]
-  touchgate prepare <version> [--date YYYY-MM-DD] [--pull-request]
+  touchgate prepare <version> [--date YYYY-MM-DD] [--push | --pull-request]
   touchgate check-entry <base revision>
   touchgate notes [<version>]
   touchgate approve [<commit>] [--key <private key>] [--no-start]
@@ -51,9 +51,9 @@ from the run's `approval` input. verify takes --branch and --repository from
 the run, --key from TOUCHGATE_KEY and --workflow-commit from
 GITHUB_WORKFLOW_SHA.
 
-A build with `--features deck` also answers `touchgate deck describe` and
-`touchgate deck run <item> <action>`, which report the release of the
-checkout to deck and run its actions.";
+A build with `--features deck` also answers `touchgate deck describe`, which
+reports the release of the checkout to deck, with the commands of its
+actions.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -70,8 +70,6 @@ fn main() -> ExitCode {
         ["approve", rest @ ..] => approve(rest),
         #[cfg(feature = "deck")]
         ["deck", "describe"] => deck::describe(),
-        #[cfg(feature = "deck")]
-        ["deck", "run", item, action] => deck::run(item, action),
         ["github-release", "--commit", commit, files @ ..] => github_release(commit, files),
         ["github-release", files @ ..] => github_release_of_run(files),
         ["wait-for-checks", rest @ ..] => wait_for_checks(rest),
@@ -127,17 +125,27 @@ fn release_run() -> Result<actions::ReleaseRun, Vec<String>> {
     actions::ReleaseRun::load().map_err(|error| vec![error])
 }
 
+/// How `touchgate prepare` lands what it prepares.
+enum Landing {
+    /// It leaves the change in the checkout.
+    Checkout,
+    /// `--push`: it commits the change and pushes it to the default branch.
+    Push,
+    /// `--pull-request`: it commits the change on `release/<version>`, pushes
+    /// it and opens a pull request.
+    PullRequest,
+}
+
 /// Turns `## Unreleased` into the section of `version`, dated `--date` or
-/// today, and sets `version` on what the project releases. With
-/// `--pull-request`, also commits that on `release/<version>`, pushes it and
-/// opens a pull request.
+/// today, and sets `version` on what the project releases. With `--push` or
+/// `--pull-request`, also lands that as [`Landing`] says.
 ///
 /// If the changelog dates `version` already and no tag names its release,
 /// prepares it again after a release that failed: moves any entries of
 /// `## Unreleased` into its section, dated `--date` or today.
 fn prepare(version: &str, args: &[&str]) -> Result<(), Vec<String>> {
     let version = Version::parse(version).map_err(|error| vec![error])?;
-    let (mut date, mut pull_request) = (None, false);
+    let (mut date, mut landing) = (None, Landing::Checkout);
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         match *flag {
@@ -145,7 +153,11 @@ fn prepare(version: &str, args: &[&str]) -> Result<(), Vec<String>> {
                 let text = args.next().ok_or_else(|| vec![USAGE.to_owned()])?;
                 date = Some(Date::parse(text).map_err(|error| vec![error])?);
             }
-            "--pull-request" => pull_request = true,
+            "--push" | "--pull-request" if !matches!(landing, Landing::Checkout) => {
+                return Err(vec![USAGE.to_owned()]);
+            }
+            "--push" => landing = Landing::Push,
+            "--pull-request" => landing = Landing::PullRequest,
             _ => return Err(vec![USAGE.to_owned()]),
         }
     }
@@ -182,16 +194,17 @@ fn prepare(version: &str, args: &[&str]) -> Result<(), Vec<String>> {
     let checked = check()?;
     assert_eq!(checked, version);
     println!("{version}");
-    if pull_request {
-        github::pull_request(
+    match landing {
+        Landing::Checkout => Ok(()),
+        Landing::Push => github::push(&version, preparation).map_err(|error| vec![error]),
+        Landing::PullRequest => github::pull_request(
             &version,
             preparation,
             &changelog_in_repository(&project)?,
             &project.registries(),
         )
-        .map_err(|error| vec![error])?;
+        .map_err(|error| vec![error]),
     }
-    Ok(())
 }
 
 /// Tags the release at `commit`, the checkout, and makes its GitHub release

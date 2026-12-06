@@ -6,7 +6,7 @@ touchgate releases a Cargo workspace to crates.io, a Python package to PyPI, or 
 
 ## Releasing
 
-1. Run `touchgate prepare 0.4.0`. It dates `## Unreleased` and sets the version. Commit that and push it to the default branch. If the default branch takes changes only through pull requests, run the `touchgate` workflow with the version instead. It opens a pull request with the same change, which you merge in any way.
+1. Run `touchgate prepare 0.4.0`. It dates `## Unreleased` and sets the version. Commit that and push it to the default branch, or run `touchgate prepare 0.4.0 --push`, which does both. If the default branch takes changes only through pull requests, run the `touchgate` workflow with the version instead. It opens a pull request with the same change, which you merge in any way.
 2. Run `touchgate approve`. It shows the commits since the last release, and the key asks for its PIN and a touch. touchgate then signs an approval of the tip of the default branch and starts `release.yml` with it. To approve another commit on the default branch, pass it: `touchgate approve <commit>`.
 
 Prepare and approve on the same day, or the next: the release must be dated the day of the approval or the day before, in UTC. For a release prepared earlier, run `touchgate prepare 0.4.0` again, which dates it anew, and push that.

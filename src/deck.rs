@@ -1,42 +1,61 @@
-//! `touchgate deck describe` and `touchgate deck run`, in a build with
-//! `--features deck`. They report the release of the checkout to deck, and
-//! run the command that the release waits for.
+//! `touchgate deck describe`, in a build with `--features deck`. It prints
+//! the release of the checkout as the JSON of deck's plugin protocol. deck's
+//! features follow the release's pull request, its run and its commits, and
+//! its actions are touchgate commands, which deck runs on the terminal.
 //!
-//! `describe` prints one JSON document: a title, the seconds after which to
-//! ask again, and one item with an ID, a title, a link, a status, a tone and
-//! its actions. Outside a checkout with a `CHANGELOG.md` at its root, it
-//! prints no items.
+//! Outside a checkout with a `CHANGELOG.md` at its root, it describes no
+//! items.
 
-use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
 use serde_json::{Value, json};
 
+use crate::approval;
 use crate::changelog::{self, Changelog};
 use crate::github::{self, Repository};
-use crate::version::Version;
+use crate::version::{Change, Date, Version};
 
-/// The ID of the one item, the release of the checkout.
-const RELEASE_ITEM: &str = "release";
-
-/// The ID of the action that prepares a release, as `touchgate prepare`.
-const PREPARE_ACTION: &str = "prepare";
-
-/// The ID of the action that approves a release, as `touchgate approve`.
-const APPROVE_ACTION: &str = "approve";
-
-/// The seconds after which deck asks again. Each `describe` fetches.
+/// The seconds after which deck describes the release again. Each
+/// `describe` fetches.
 const REFRESH_AFTER: u64 = 120;
 
-/// Where the release of the default branch is, as origin has it.
-#[derive(Debug, PartialEq)]
+/// The seconds after an approval during which deck looks for its release
+/// run every few seconds.
+const WATCH_AFTER_APPROVAL: u64 = 120;
+
+/// The release of the default branch, as origin has it.
+struct Release {
+    repository: Repository,
+    /// The commit of the default branch.
+    commit: String,
+    /// The commit of `publish`, which the release runs from.
+    workflow_commit: String,
+    position: ReleasePosition,
+}
+
+/// Where the release of the default branch is.
 enum ReleasePosition {
-    /// Entries are under `## Unreleased`, for a release to prepare.
-    Unreleased,
+    /// Entries are under `## Unreleased`, for a version after `current` to
+    /// prepare.
+    Unreleased {
+        current: Option<Version>,
+        /// The lines under `## Unreleased`, with their headings.
+        lines: Vec<String>,
+        requires_pull_request: bool,
+    },
     /// The newest version in the changelog is prepared, and no tag names
-    /// it. It waits for an approval.
-    Prepared(Version),
+    /// it.
+    Prepared {
+        version: Version,
+        date: Date,
+        /// Whether the date no longer admits an approval.
+        stale: bool,
+        /// When the commit was made, in seconds since the Unix epoch. A
+        /// release run from after then is this release's.
+        committed: i64,
+        requires_pull_request: bool,
+    },
     /// The newest version in the changelog is tagged.
     Released(Version),
 }
@@ -46,15 +65,6 @@ pub fn describe() -> Result<(), Vec<String>> {
     let located = has_changelog().then(locate_release);
     println!("{}", description(located.as_ref()));
     Ok(())
-}
-
-/// Runs the action `action` of the item `item`, which deck asks for.
-pub fn run(item: &str, action: &str) -> Result<(), Vec<String>> {
-    match (item, action) {
-        (RELEASE_ITEM, PREPARE_ACTION) => prepare_asked_version(),
-        (RELEASE_ITEM, APPROVE_ACTION) => crate::approve(&[]),
-        _ => Err(vec![format!("touchgate has no action {action} on {item}")]),
-    }
 }
 
 /// Returns whether the working directory is in a git checkout with a
@@ -69,41 +79,70 @@ fn has_changelog() -> bool {
         .is_some_and(|root| Path::new(&root).join("CHANGELOG.md").is_file())
 }
 
-/// Fetches the default branch and its tags, and returns the repository and
-/// where its release is.
-fn locate_release() -> Result<(Repository, ReleasePosition), String> {
+/// Fetches the default branch, its tags and `publish`, and returns where
+/// the release of the default branch is.
+fn locate_release() -> Result<Release, String> {
     let joined = |errors: Vec<String>| errors.join(" ");
+    let git = |args: &[&str]| -> Result<String, String> {
+        let text = crate::run(Command::new("git").args(args)).map_err(joined)?;
+        Ok(text.trim().to_owned())
+    };
     let repository = Repository::of_checkout()?;
     let tracking = crate::fetch_release_refs(&repository).map_err(joined)?;
-    let text = crate::run(Command::new("git").args(["show", &format!("{tracking}:CHANGELOG.md")]))
-        .map_err(joined)?;
-    if !changelog::unreleased_entries(&text).is_empty() {
-        return Ok((repository, ReleasePosition::Unreleased));
-    }
+    let text = git(&["show", &format!("{tracking}:CHANGELOG.md")])?;
+    let commit = git(&["rev-parse", "--verify", &tracking])?;
     let changelog = Changelog::parse(&text).map_err(joined)?;
-    let (version, _) = changelog
-        .newest_release()
-        .ok_or("CHANGELOG.md has no released section")?;
-    let position = if github::is_released(version)? {
-        ReleasePosition::Released(version.clone())
-    } else {
-        ReleasePosition::Prepared(version.clone())
+    let newest = changelog.newest_release();
+    let unreleased = !changelog::unreleased_entries(&text).is_empty();
+    let position = match newest {
+        Some((version, _)) if !unreleased && github::is_released(version)? => {
+            ReleasePosition::Released(version.clone())
+        }
+        Some((version, date)) if !unreleased => ReleasePosition::Prepared {
+            version: version.clone(),
+            date,
+            stale: approval::check_release_date(version, date, unix_now()).is_err(),
+            committed: git(&["show", "-s", "--format=%ct", &commit])?
+                .parse()
+                .map_err(|_| format!("git: no time for {commit}"))?,
+            requires_pull_request: github::requires_pull_request(&repository.default_branch),
+        },
+        _ => ReleasePosition::Unreleased {
+            current: newest.map(|(version, _)| version.clone()),
+            lines: changelog::unreleased_lines(&text)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            requires_pull_request: github::requires_pull_request(&repository.default_branch),
+        },
     };
-    Ok((repository, position))
+    Ok(Release {
+        workflow_commit: git(&["rev-parse", "--verify", "refs/remotes/origin/publish"])?,
+        repository,
+        commit,
+        position,
+    })
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or_default()
 }
 
 /// Returns the description of the release that `located` found, or of no
 /// release if there is none to look for.
-fn description(located: Option<&Result<(Repository, ReleasePosition), String>>) -> Value {
+fn description(located: Option<&Result<Release, String>>) -> Value {
     let items = match located {
         None => vec![],
         Some(Err(error)) => vec![json!({
-            "id": RELEASE_ITEM,
+            "id": "release",
             "title": "this checkout",
             "status": error,
             "tone": "failed",
         })],
-        Some(Ok((repository, position))) => vec![release_item(repository, position)],
+        Some(Ok(release)) => vec![release_item(release)],
     };
     json!({
         "deck": 1,
@@ -113,73 +152,209 @@ fn description(located: Option<&Result<(Repository, ReleasePosition), String>>) 
     })
 }
 
-/// Returns the item of the release of `repository` at `position`, with the
-/// action that it waits for.
-fn release_item(repository: &Repository, position: &ReleasePosition) -> Value {
-    let (status, tone, actions) = match position {
-        ReleasePosition::Unreleased => (
-            "entries under ## Unreleased, to prepare".to_owned(),
-            "plain",
-            vec![action(PREPARE_ACTION, "prepare a version")],
-        ),
-        ReleasePosition::Prepared(version) => (
-            format!("{version} waits for your approval"),
-            "waiting",
-            vec![action(APPROVE_ACTION, "approve with the security key")],
-        ),
-        ReleasePosition::Released(version) => (format!("{version} is released"), "passed", vec![]),
-    };
+/// Returns the item of `release`: its state, its details, the features of
+/// deck that follow it, and the action it waits for.
+fn release_item(release: &Release) -> Value {
+    let name = &release.repository.name;
+    let default = &release.repository.default_branch;
+    let page = |path: &str| format!("https://github.com/{name}/{path}");
+    let commit = &release.commit;
+    // A release pull request takes the item over while it is open.
+    let pull_request = json!({ "feature": "github.pull_request", "head_prefix": "release/" });
     let mut item = json!({
-        "id": RELEASE_ITEM,
-        "title": repository.name,
-        "link": format!("https://github.com/{}", repository.name),
-        "status": status,
-        "tone": tone,
-        "actions": actions,
+        "id": "release",
+        "title": name,
+        "link": format!("https://github.com/{name}"),
     });
-    // A prepared release waits for an approval, which deck passes on to the
-    // terminal.
-    if let ReleasePosition::Prepared(_) = position {
-        item["waiting_for"] = json!("permission");
+    let fields = match &release.position {
+        ReleasePosition::Unreleased {
+            current,
+            lines,
+            requires_pull_request,
+        } => {
+            let mut details = vec![json!([
+                { "text": "Unreleased", "style": "bold" },
+                { "text": " in ", "style": "dim" },
+                { "text": "CHANGELOG.md", "style": "dim", "link": page(&format!("blob/{default}/CHANGELOG.md")) },
+                { "text": format!(" on {default}"), "style": "dim" },
+            ])];
+            details.extend(lines.iter().map(|line| {
+                let style = if line.starts_with('#') {
+                    "accent"
+                } else {
+                    "plain"
+                };
+                json!([{ "text": "  " }, { "text": line, "style": style }])
+            }));
+            json!({
+                "status": "entries under ## Unreleased, to prepare",
+                "tone": "plain",
+                "details": details,
+                "features": [pull_request],
+                "actions": [prepare_action(current.as_ref(), lines, *requires_pull_request, release)],
+            })
+        }
+        ReleasePosition::Prepared {
+            version,
+            date,
+            stale,
+            committed,
+            requires_pull_request,
+        } => {
+            let mut details = vec![
+                json!([
+                    { "text": "Release   " },
+                    { "text": version.to_string(), "style": "accent" },
+                    { "text": format!("  dated {date} in "), "style": "dim" },
+                    { "text": "CHANGELOG.md", "style": "dim", "link": page(&format!("blob/{commit}/CHANGELOG.md")) },
+                ]),
+                json!([
+                    { "text": "Commit    " },
+                    { "text": commit, "style": "accent", "link": page(&format!("commit/{commit}")) },
+                ]),
+                json!([
+                    { "text": "Runs from " },
+                    { "text": "publish", "link": page("tree/publish") },
+                    { "text": " at " },
+                    { "text": release.workflow_commit, "style": "accent", "link": page(&format!("commit/{}", release.workflow_commit)) },
+                ]),
+            ];
+            let mut actions = vec![json!({
+                "id": "approve",
+                "key": "enter",
+                "label": "approve with the security key",
+                "when": ["waiting", "failed"],
+                "run": ["approve"],
+                "watch": WATCH_AFTER_APPROVAL,
+            })];
+            if *stale {
+                details.push(json!([]));
+                details.push(json!([{
+                    "text": format!("CHANGELOG.md dates {version} {date}, and an approval must come that day or the next, in UTC. Press p to date it anew."),
+                    "style": "running",
+                }]));
+                actions.push(json!({
+                    "id": "again",
+                    "key": "p",
+                    "label": format!("date {version} anew"),
+                    "when": ["waiting", "failed"],
+                    "run": ["prepare", version.to_string(), "--{landing}"],
+                    "worktree": commit,
+                    "fields": [landing_field(*requires_pull_request, default)],
+                }));
+            }
+            json!({
+                "status": format!("{version} waits for your approval"),
+                "tone": "waiting",
+                "waiting_for": "permission",
+                "details": details,
+                "features": [
+                    pull_request,
+                    {
+                        "feature": "github.run",
+                        "workflow": "release.yml",
+                        "branch": "publish",
+                        "event": "workflow_dispatch",
+                        "since": committed.to_string(),
+                        "label": format!("the release run of {version}"),
+                    },
+                    { "feature": "git.commits", "commit": commit, "repository": name, "mark": "the commit to release" },
+                ],
+                "actions": actions,
+            })
+        }
+        ReleasePosition::Released(version) => json!({
+            "status": format!("{version} is released"),
+            "tone": "passed",
+            "details": [[
+                { "text": "Release   " },
+                { "text": version.to_string(), "style": "accent", "link": page(&format!("releases/tag/v{version}")) },
+            ]],
+        }),
+    };
+    if let (Value::Object(item), Value::Object(fields)) = (&mut item, fields) {
+        item.extend(fields);
     }
     item
 }
 
-fn action(id: &str, label: &str) -> Value {
-    json!({ "id": id, "key": "enter", "label": label })
+/// Returns the action that prepares a version after `current` in a worktree
+/// of the release's commit, and lands it: a field for the version, with the
+/// one that the `lines` under `## Unreleased` call for picked, and one for
+/// the landing.
+fn prepare_action(
+    current: Option<&Version>,
+    lines: &[String],
+    requires_pull_request: bool,
+    release: &Release,
+) -> Value {
+    let has = |heading: &str| lines.iter().any(|line| line.trim() == heading);
+    let change = if has("### Removed") || has("### Changed") {
+        Change::Break
+    } else if has("### Added") || has("### Deprecated") {
+        Change::Addition
+    } else {
+        Change::Fix
+    };
+    let first = Version::parse("0.0.0").expect("0.0.0 is a version");
+    let (versions, suggested) = current.unwrap_or(&first).next_versions(change);
+    let options: Vec<Value> = versions
+        .iter()
+        .enumerate()
+        .map(|(index, (version, kind))| {
+            json!({
+                "value": version.to_string(),
+                "label": format!("{version}  {kind}"),
+                "note": (index == suggested).then_some("suggested"),
+            })
+        })
+        .collect();
+    json!({
+        "id": "prepare",
+        "key": "enter",
+        "label": "prepare and land",
+        "when": ["plain"],
+        "run": ["prepare", "{version}", "--{landing}"],
+        "worktree": release.commit,
+        "fields": [
+            { "id": "version", "label": "Version", "options": options, "default": suggested },
+            landing_field(requires_pull_request, &release.repository.default_branch),
+        ],
+    })
 }
 
-/// Asks for the version to prepare on the terminal, and prepares it in the
-/// checkout as `touchgate prepare` does.
-fn prepare_asked_version() -> Result<(), Vec<String>> {
-    eprint!("The version to prepare, such as 0.4.0: ");
-    let _ = std::io::stderr().flush();
-    let mut version = String::new();
-    std::io::stdin()
-        .read_line(&mut version)
-        .map_err(|error| vec![format!("reading the version: {error}")])?;
-    let version = version.trim();
-    if version.is_empty() {
-        return Err(vec!["no version given".to_owned()]);
-    }
-    crate::prepare(version, &[])?;
-    eprintln!("Prepared {version}. Commit it and push it to the default branch.");
-    Ok(())
+/// Returns the field of the way to land: a push to `default`, or a pull
+/// request, picked at first if the branch requires one.
+fn landing_field(requires_pull_request: bool, default: &str) -> Value {
+    json!({
+        "id": "landing",
+        "label": "Lands by",
+        "options": [
+            { "value": "push", "label": format!("a push to {default}") },
+            { "value": "pull-request", "label": "a pull request from release/<version>" },
+        ],
+        "default": usize::from(requires_pull_request),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn repository() -> Repository {
-        Repository {
-            name: "o/r".to_owned(),
-            default_branch: "main".to_owned(),
+    fn release(position: ReleasePosition) -> Release {
+        Release {
+            repository: Repository {
+                name: "o/r".to_owned(),
+                default_branch: "main".to_owned(),
+            },
+            commit: "c".repeat(40),
+            workflow_commit: "w".repeat(40),
+            position,
         }
     }
 
-    fn located(position: ReleasePosition) -> Value {
-        description(Some(&Ok((repository(), position))))
+    fn version(text: &str) -> Version {
+        Version::parse(text).unwrap()
     }
 
     #[test]
@@ -191,31 +366,67 @@ mod tests {
     }
 
     #[test]
-    fn offers_what_each_release_waits_for() {
-        let version = Version::parse("0.3.0").unwrap();
-        let prepared = located(ReleasePosition::Prepared(version.clone()));
+    fn offers_to_prepare_the_version_the_entries_call_for() {
+        let item = release_item(&release(ReleasePosition::Unreleased {
+            current: Some(version("0.3.0")),
+            lines: vec!["### Added".to_owned(), "- A flag.".to_owned()],
+            requires_pull_request: true,
+        }));
+        assert_eq!(item["tone"], "plain");
+        assert_eq!(item["features"][0]["feature"], "github.pull_request");
+        assert_eq!(item["details"][2][1]["text"], "- A flag.");
+        let action = &item["actions"][0];
         assert_eq!(
-            prepared["items"][0],
-            json!({
-                "id": "release",
-                "title": "o/r",
-                "link": "https://github.com/o/r",
-                "status": "0.3.0 waits for your approval",
-                "tone": "waiting",
-                "waiting_for": "permission",
-                "actions": [{ "id": "approve", "key": "enter", "label": "approve with the security key" }],
-            })
+            action["run"],
+            json!(["prepare", "{version}", "--{landing}"])
         );
-        let unreleased = located(ReleasePosition::Unreleased);
-        assert_eq!(unreleased["items"][0]["actions"][0]["id"], "prepare");
-        assert_eq!(unreleased["items"][0].get("waiting_for"), None);
-        let released = located(ReleasePosition::Released(version));
-        assert_eq!(released["items"][0]["tone"], "passed");
-        assert_eq!(released["items"][0]["actions"], json!([]));
+        assert_eq!(action["worktree"], "c".repeat(40));
+        let versions = &action["fields"][0];
+        assert_eq!(versions["options"][1]["value"], "0.4.0");
+        assert_eq!(versions["options"][1]["note"], "suggested");
+        assert_eq!(versions["default"], 1);
+        assert_eq!(action["fields"][1]["default"], 1);
     }
 
     #[test]
-    fn reports_a_failure_as_an_item() {
+    fn a_prepared_release_waits_for_an_approval_and_its_run() {
+        let prepared = |stale| {
+            release_item(&release(ReleasePosition::Prepared {
+                version: version("0.4.0"),
+                date: Date::parse("2026-11-14").unwrap(),
+                stale,
+                committed: 1_794_659_942,
+                requires_pull_request: false,
+            }))
+        };
+        let item = prepared(false);
+        assert_eq!(item["status"], "0.4.0 waits for your approval");
+        assert_eq!(item["waiting_for"], "permission");
+        assert_eq!(item["features"][1]["since"], "1794659942");
+        assert_eq!(item["features"][2]["feature"], "git.commits");
+        assert_eq!(
+            item["actions"],
+            json!([{
+                "id": "approve",
+                "key": "enter",
+                "label": "approve with the security key",
+                "when": ["waiting", "failed"],
+                "run": ["approve"],
+                "watch": 120,
+            }])
+        );
+        let stale = prepared(true);
+        assert_eq!(
+            stale["actions"][1]["run"],
+            json!(["prepare", "0.4.0", "--{landing}"])
+        );
+    }
+
+    #[test]
+    fn describes_a_released_version_and_a_failure() {
+        let released = release_item(&release(ReleasePosition::Released(version("0.4.0"))));
+        assert_eq!(released["tone"], "passed");
+        assert_eq!(released.get("actions"), None);
         let failed = description(Some(&Err("gh: not logged in".to_owned())));
         assert_eq!(failed["items"][0]["tone"], "failed");
         assert_eq!(failed["items"][0]["status"], "gh: not logged in");
