@@ -79,7 +79,9 @@ impl Version {
     /// Returns the versions that can follow this one, each with its kind,
     /// and the index of the one that `change` calls for. A pre-release is
     /// followed first by its final release, which it calls for whatever the
-    /// change. Before 1.0.0, a break raises the minor part.
+    /// change. As in Cargo's caret requirements, a break raises the leftmost
+    /// part that is not zero: the minor part before 1.0.0, and the patch
+    /// before 0.1.0. An addition raises at most the minor part.
     #[cfg(any(test, feature = "deck"))]
     pub fn next_versions(&self, change: Change) -> (Vec<(Version, &'static str)>, usize) {
         let release = |major, minor, patch| Version {
@@ -98,10 +100,19 @@ impl Version {
             (release(major, minor + 1, 0), "minor"),
             (release(major + 1, 0, 0), "major"),
         ]);
-        let suggested = match (self.is_pre_release(), change) {
-            (true, _) | (false, Change::Fix) => 0,
-            (false, Change::Break) if major > 0 => 2,
-            (false, Change::Addition | Change::Break) => 1,
+        if self.is_pre_release() {
+            return (next, 0);
+        }
+        // The index in `next` of the part that a break raises.
+        let breaking = match (major, minor) {
+            (0, 0) => 0,
+            (0, _) => 1,
+            _ => 2,
+        };
+        let suggested = match change {
+            Change::Fix => 0,
+            Change::Addition => breaking.min(1),
+            Change::Break => breaking,
         };
         (next, suggested)
     }
@@ -253,6 +264,9 @@ mod tests {
             ("0.3.2 0.4.0 1.0.0".to_owned(), "0.3.2".to_owned())
         );
         assert_eq!(suggested("0.3.1", Change::Break).1, "0.4.0");
+        assert_eq!(suggested("0.3.1", Change::Addition).1, "0.4.0");
+        assert_eq!(suggested("0.0.2", Change::Break).1, "0.0.3");
+        assert_eq!(suggested("0.0.2", Change::Addition).1, "0.0.3");
         assert_eq!(suggested("1.2.0", Change::Break).1, "2.0.0");
         assert_eq!(suggested("1.2.0", Change::Addition).1, "1.3.0");
         assert_eq!(
