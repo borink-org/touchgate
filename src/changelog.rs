@@ -290,6 +290,23 @@ pub fn unreleased_entries(text: &str) -> Vec<&str> {
     lines
 }
 
+/// Returns what the entries under `## Unreleased` change, by their headings:
+/// a removal or a change breaks compatibility, and an addition or a
+/// deprecation adds to the interface.
+#[cfg(feature = "deck")]
+pub fn unreleased_change(text: &str) -> crate::version::Change {
+    use crate::version::Change;
+    let lines = unreleased_lines(text);
+    let has = |heading: &str| lines.iter().any(|line| line.trim() == heading);
+    if has("### Removed") || has("### Changed") {
+        Change::Break
+    } else if has("### Added") || has("### Deprecated") {
+        Change::Addition
+    } else {
+        Change::Fix
+    }
+}
+
 /// Returns the non-blank lines under `## Unreleased`, with their subsection
 /// headings, as [`unreleased_entries`] reads any text.
 pub fn unreleased_lines(text: &str) -> Vec<&str> {

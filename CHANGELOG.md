@@ -5,7 +5,7 @@
 ### Added
 
 - `touchgate deck describe`, in a build with `--features deck`, which makes touchgate a plugin of deck. It prints, as JSON, where the release of the checkout is: entries to prepare, a version that waits for your approval, or a released version. It names the touchgate commands that prepare, land and approve the release, which deck runs, and the features of deck that follow the release's pull request, its run and its commits. A version that waits says it waits for `permission`. The binaries that CI builds leave it out.
-- `touchgate prepare --push`, which commits what it prepares and pushes it to the default branch.
+- `touchgate prepare --land`, which commits what it prepares and pushes it to the default branch, or opens a pull request as `--pull-request` does if a ruleset makes the branch take changes only through pull requests.
 
 ## 0.3.0 - 2026-11-14
 

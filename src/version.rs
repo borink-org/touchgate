@@ -157,6 +157,18 @@ impl fmt::Display for Version {
     }
 }
 
+/// Returns the time in seconds since the Unix epoch.
+///
+/// # Errors
+///
+/// Returns an error if the clock is before 1970.
+pub fn unix_time() -> Result<i64, String> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_secs() as i64)
+}
+
 /// A calendar date, `YYYY-MM-DD`. The field order is the date order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Date {
@@ -193,11 +205,7 @@ impl Date {
 
     /// Returns today's date in UTC.
     pub fn today() -> Self {
-        let seconds = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("the clock is after 1970")
-            .as_secs();
-        Self::of_unix_time(seconds as i64)
+        Self::of_unix_time(unix_time().expect("the clock is after 1970"))
     }
 
     /// Returns the UTC date of a time in seconds since the Unix epoch.

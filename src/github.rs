@@ -201,14 +201,24 @@ touchgate approve
     Ok(())
 }
 
-/// Commits the prepared release with your name and pushes it to the default
-/// branch. Git has the terminal, so that a hook or a signing key can ask for
+/// Lands the prepared release on the default branch. If a ruleset makes the
+/// branch take changes only through pull requests, opens one as
+/// [`pull_request`] does. Otherwise commits the release with your name and
+/// pushes it, with the terminal, so that a hook or a signing key can ask for
 /// something.
-pub fn push(version: &Version, preparation: Preparation) -> Result<(), String> {
+pub fn land(
+    version: &Version,
+    preparation: Preparation,
+    changelog: &str,
+    registries: &[Registry],
+) -> Result<(), String> {
+    let default = Repository::of_checkout()?.default_branch;
+    if requires_pull_request(&default) {
+        return pull_request(version, preparation, changelog, registries);
+    }
     if !has_changes(version)? {
         return Ok(());
     }
-    let default = Repository::of_checkout()?.default_branch;
     let message = preparation.commit_message(version);
     git_on_terminal(&["commit", "--all", "--quiet", "--message", &message])?;
     git_on_terminal(&[
@@ -233,8 +243,7 @@ fn has_changes(version: &Version) -> Result<bool, String> {
 
 /// Returns whether a ruleset makes `branch` take changes only through pull
 /// requests. Returns false if GitHub does not say.
-#[cfg(feature = "deck")]
-pub fn requires_pull_request(branch: &str) -> bool {
+fn requires_pull_request(branch: &str) -> bool {
     gh(&[
         "api",
         &format!("repos/{{owner}}/{{repo}}/rules/branches/{branch}"),
