@@ -72,7 +72,7 @@ Within its 15 minutes, anyone who can start the workflow can start it again with
 
 ## Installing touchgate in a workflow
 
-Each job installs touchgate with `borink-org/touchgate/install`, pinned to the commit of a release. The action downloads the static Linux binary of that release. It then runs `gh attestation verify`, which checks that touchgate's own `release.yml` built the binary on touchgate's `publish` branch. The action fails for a commit that is not a release, unless you set `from-source: true` to build that commit with cargo.
+Each job installs touchgate with `borink-org/touchgate/install`, pinned to the commit of a release. The action downloads the static Linux binary of that release. It then runs `gh attestation verify`, which checks that touchgate's own `release.yml` built the binary on touchgate's `publish` branch, and that the same workflow attested the binary as built from the commit the action is pinned to. The action fails for a commit that is not a release, unless you set `from-source: true` to build that commit with cargo.
 
 ## A Python package on PyPI
 

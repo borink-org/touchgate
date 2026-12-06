@@ -29,9 +29,22 @@ fi
 
 file="touchgate-$(uname -m)-unknown-linux-musl"
 gh release download "v$version" --repo "$repo" --pattern "$file" --dir "$bin" --clobber
-gh attestation verify "$bin/$file" --repo "$repo" \
-  --signer-workflow "$repo/.github/workflows/release.yml" \
+verify=(
+  gh attestation verify "$bin/$file" --repo "$repo"
+  --signer-workflow "$repo/.github/workflows/release.yml"
   --source-ref refs/heads/publish --deny-self-hosted-runners
+)
+"${verify[@]}"
+# The provenance names only the commit of publish that built the binary.
+# A second attestation by the same workflow names the release commit.
+named=$(
+  "${verify[@]}" --predicate-type https://github.com/borink-org/touchgate/release-commit/v1 \
+    --format json --jq '.[].verificationResult.statement.predicate.commit' | sort -u
+)
+if [[ $named != "$commit" ]]; then
+  echo "::error::the attestation of $file names the release commit ${named:-<none>}, not $commit"
+  exit 1
+fi
 mv "$bin/$file" "$bin/touchgate"
 chmod +x "$bin/touchgate"
 echo "$bin" >> "$GITHUB_PATH"
