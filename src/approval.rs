@@ -284,11 +284,7 @@ pub fn verify(repo: &Path, signed: &SignedApproval, expected: &Expected) -> Resu
             approval.workflow_commit, expected.workflow_commit
         ));
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_secs() as i64;
-    let age = now - approval.time;
+    let age = crate::version::unix_time()? - approval.time;
     if age > expected.max_age_seconds {
         return Err(format!(
             "the approval is {} old, older than the {} an approval lasts. Approve again",

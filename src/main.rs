@@ -34,7 +34,7 @@ const APPROVAL_ASSET: &str = "touchgate-approval.txt";
 const USAGE: &str = "\
 usage:
   touchgate check [--build]
-  touchgate prepare <version> [--date YYYY-MM-DD] [--pull-request]
+  touchgate prepare <version> [--date YYYY-MM-DD] [--land | --pull-request]
   touchgate check-entry <base revision>
   touchgate notes [<version>]
   touchgate approve [<commit>] [--key <private key>] [--no-start]
@@ -51,9 +51,9 @@ from the run's `approval` input. verify takes --branch and --repository from
 the run, --key from TOUCHGATE_KEY and --workflow-commit from
 GITHUB_WORKFLOW_SHA.
 
-A build with `--features deck` also answers `touchgate deck describe` and
-`touchgate deck run <item> <action>`, which report the release of the
-checkout to deck and run its actions.";
+A build with `--features deck` also answers `touchgate deck describe`, which
+reports the release of the checkout to deck, with the commands of its
+actions.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -70,8 +70,6 @@ fn main() -> ExitCode {
         ["approve", rest @ ..] => approve(rest),
         #[cfg(feature = "deck")]
         ["deck", "describe"] => deck::describe(),
-        #[cfg(feature = "deck")]
-        ["deck", "run", item, action] => deck::run(item, action),
         ["github-release", "--commit", commit, files @ ..] => github_release(commit, files),
         ["github-release", files @ ..] => github_release_of_run(files),
         ["wait-for-checks", rest @ ..] => wait_for_checks(rest),
@@ -127,17 +125,28 @@ fn release_run() -> Result<actions::ReleaseRun, Vec<String>> {
     actions::ReleaseRun::load().map_err(|error| vec![error])
 }
 
+/// How `touchgate prepare` lands what it prepares.
+enum Landing {
+    /// It leaves the change in the checkout.
+    Checkout,
+    /// `--land`: it lands the change on the default branch, as
+    /// [`github::land`] says.
+    Land,
+    /// `--pull-request`: it commits the change on `release/<version>`, pushes
+    /// it and opens a pull request.
+    PullRequest,
+}
+
 /// Turns `## Unreleased` into the section of `version`, dated `--date` or
-/// today, and sets `version` on what the project releases. With
-/// `--pull-request`, also commits that on `release/<version>`, pushes it and
-/// opens a pull request.
+/// today, and sets `version` on what the project releases. With `--land` or
+/// `--pull-request`, also lands that as [`Landing`] says.
 ///
 /// If the changelog dates `version` already and no tag names its release,
 /// prepares it again after a release that failed: moves any entries of
 /// `## Unreleased` into its section, dated `--date` or today.
 fn prepare(version: &str, args: &[&str]) -> Result<(), Vec<String>> {
     let version = Version::parse(version).map_err(|error| vec![error])?;
-    let (mut date, mut pull_request) = (None, false);
+    let (mut date, mut landing) = (None, Landing::Checkout);
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         match *flag {
@@ -145,7 +154,11 @@ fn prepare(version: &str, args: &[&str]) -> Result<(), Vec<String>> {
                 let text = args.next().ok_or_else(|| vec![USAGE.to_owned()])?;
                 date = Some(Date::parse(text).map_err(|error| vec![error])?);
             }
-            "--pull-request" => pull_request = true,
+            "--land" | "--pull-request" if !matches!(landing, Landing::Checkout) => {
+                return Err(vec![USAGE.to_owned()]);
+            }
+            "--land" => landing = Landing::Land,
+            "--pull-request" => landing = Landing::PullRequest,
             _ => return Err(vec![USAGE.to_owned()]),
         }
     }
@@ -182,27 +195,23 @@ fn prepare(version: &str, args: &[&str]) -> Result<(), Vec<String>> {
     let checked = check()?;
     assert_eq!(checked, version);
     println!("{version}");
-    if pull_request {
-        github::pull_request(
-            &version,
-            preparation,
-            &changelog_in_repository(&project)?,
-            &project.registries(),
-        )
-        .map_err(|error| vec![error])?;
-    }
-    Ok(())
+    let land = match landing {
+        Landing::Checkout => return Ok(()),
+        Landing::Land => github::land,
+        Landing::PullRequest => github::pull_request,
+    };
+    let changelog = changelog_in_repository(&project)?;
+    land(&version, preparation, &changelog, &project.registries()).map_err(|error| vec![error])
 }
 
 /// Tags the release at `commit`, the checkout, and makes its GitHub release
 /// with its section of the changelog as the notes, and `files` attached.
 fn github_release(commit: &str, files: &[&str]) -> Result<(), Vec<String>> {
     let version = check()?;
-    let head = run(Command::new("git").args(["rev-parse", "--verify", "HEAD^{commit}"]))?;
-    if head.trim_end() != commit {
+    let head = commit_of("HEAD")?;
+    if head != commit {
         return Err(vec![format!(
-            "the checkout is {}, not the release {commit}",
-            head.trim_end()
+            "the checkout is {head}, not the release {commit}"
         )]);
     }
     let changelog = changelog_in_repository(&Project::load()?)?;
@@ -466,25 +475,11 @@ fn approve(args: &[&str]) -> Result<(), Vec<String>> {
 
     let repository = github::Repository::of_checkout().map_err(|error| vec![error])?;
     let tracking = fetch_release_refs(&repository)?;
-    let commit = run(Command::new("git").args([
-        "rev-parse",
-        "--verify",
-        "--end-of-options",
-        &format!("{}^{{commit}}", revision.unwrap_or(&tracking)),
-    ]))?;
-    let commit = commit.trim_end();
-    let workflow_commit = run(Command::new("git").args([
-        "rev-parse",
-        "--verify",
-        "refs/remotes/origin/publish^{commit}",
-    ]))?;
-    let workflow_commit = workflow_commit.trim_end();
+    let commit = &commit_of(revision.unwrap_or(&tracking))?;
+    let workflow_commit = &commit_of(PUBLISH_TRACKING)?;
     let (version, date) = approval::approvable_release(Path::new("."), commit, &tracking)
         .map_err(|error| vec![error])?;
-    let time = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| vec![error.to_string()])?
-        .as_secs() as i64;
+    let time = version::unix_time().map_err(|error| vec![error])?;
     approval::check_release_date(&version, date, time).map_err(|error| vec![error])?;
 
     show_changes(commit)?;
@@ -523,7 +518,7 @@ fn fetch_release_refs(repository: &github::Repository) -> Result<String, Vec<Str
         "--tags",
         "origin",
         &format!("+refs/heads/{default}:{tracking}"),
-        "+refs/heads/publish:refs/remotes/origin/publish",
+        &format!("+refs/heads/publish:{PUBLISH_TRACKING}"),
     ]))?;
     Ok(tracking)
 }
@@ -711,6 +706,20 @@ fn run(command: &mut Command) -> Result<String, Vec<String>> {
 }
 
 /// Returns the output of the program `name`, which must be UTF-8.
+/// The ref that tracks `publish` once [`fetch_release_refs`] fetched it.
+const PUBLISH_TRACKING: &str = "refs/remotes/origin/publish";
+
+/// Returns the full hash of the commit that `revision` names.
+fn commit_of(revision: &str) -> Result<String, Vec<String>> {
+    let commit = run(Command::new("git").args([
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        &format!("{revision}^{{commit}}"),
+    ]))?;
+    Ok(commit.trim_end().to_owned())
+}
+
 fn utf8(bytes: Vec<u8>, name: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{name} wrote output that is not UTF-8"))
 }

@@ -149,8 +149,7 @@ pub fn pull_request(
     registries: &[Registry],
 ) -> Result<(), String> {
     let release = GitHubRelease::of(version, changelog)?;
-    if git(&["status", "--porcelain"])?.is_empty() {
-        println!("{version} needs no change: approve the default branch with `touchgate approve`");
+    if !has_changes(version)? {
         return Ok(());
     }
     let branch = release_branch(version);
@@ -200,6 +199,58 @@ touchgate approve
         }
     }
     Ok(())
+}
+
+/// Lands the prepared release on the default branch. If a ruleset makes the
+/// branch take changes only through pull requests, opens one as
+/// [`pull_request`] does. Otherwise commits the release with your name and
+/// pushes it, with the terminal, so that a hook or a signing key can ask for
+/// something.
+pub fn land(
+    version: &Version,
+    preparation: Preparation,
+    changelog: &str,
+    registries: &[Registry],
+) -> Result<(), String> {
+    let default = Repository::of_checkout()?.default_branch;
+    if requires_pull_request(&default) {
+        return pull_request(version, preparation, changelog, registries);
+    }
+    if !has_changes(version)? {
+        return Ok(());
+    }
+    let message = preparation.commit_message(version);
+    git_on_terminal(&["commit", "--all", "--quiet", "--message", &message])?;
+    git_on_terminal(&[
+        "push",
+        "--quiet",
+        "origin",
+        &format!("HEAD:refs/heads/{default}"),
+    ])?;
+    println!("Pushed {version} to {default}. Approve it with `touchgate approve`.");
+    Ok(())
+}
+
+/// Returns whether the checkout has changes to commit, and says so if it has
+/// none.
+fn has_changes(version: &Version) -> Result<bool, String> {
+    if git(&["status", "--porcelain"])?.is_empty() {
+        println!("{version} needs no change: approve the default branch with `touchgate approve`");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Returns whether a ruleset makes `branch` take changes only through pull
+/// requests. Returns false if GitHub does not say.
+fn requires_pull_request(branch: &str) -> bool {
+    gh(&[
+        "api",
+        &format!("repos/{{owner}}/{{repo}}/rules/branches/{branch}"),
+        "--jq",
+        "any(.[]; .type == \"pull_request\")",
+    ])
+    .is_ok_and(|text| text.trim() == "true")
 }
 
 /// Tags `commit` and makes its GitHub release, as [`GitHubRelease::of`]
@@ -404,6 +455,19 @@ fn gh(args: &[&str]) -> Result<String, String> {
 
 fn git(args: &[&str]) -> Result<String, String> {
     output("git", Command::new("git").args(args))
+}
+
+/// Runs `git` with the terminal, and fails if it fails.
+fn git_on_terminal(args: &[&str]) -> Result<(), String> {
+    let status = Command::new("git")
+        .args(args)
+        .status()
+        .map_err(|error| format!("git: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("git {} failed: {status}", args[0]))
+    }
 }
 
 fn output(name: &str, command: &mut Command) -> Result<String, String> {

@@ -63,7 +63,60 @@ impl Version {
     }
 }
 
+/// What a release changes, which decides the version it gets.
+#[cfg(any(test, feature = "deck"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Change {
+    /// It fixes what was there.
+    Fix,
+    /// It adds to the interface.
+    Addition,
+    /// It breaks compatibility.
+    Break,
+}
+
 impl Version {
+    /// Returns the versions that can follow this one, each with its kind,
+    /// and the index of the one that `change` calls for. A pre-release is
+    /// followed first by its final release, which it calls for whatever the
+    /// change. As in Cargo's caret requirements, a break raises the leftmost
+    /// part that is not zero: the minor part before 1.0.0, and the patch
+    /// before 0.1.0. An addition raises at most the minor part.
+    #[cfg(any(test, feature = "deck"))]
+    pub fn next_versions(&self, change: Change) -> (Vec<(Version, &'static str)>, usize) {
+        let release = |major, minor, patch| Version {
+            major,
+            minor,
+            patch,
+            pre: Vec::new(),
+        };
+        let (major, minor, patch) = (self.major, self.minor, self.patch);
+        let mut next = Vec::new();
+        if self.is_pre_release() {
+            next.push((release(major, minor, patch), "final release"));
+        }
+        next.extend([
+            (release(major, minor, patch + 1), "patch"),
+            (release(major, minor + 1, 0), "minor"),
+            (release(major + 1, 0, 0), "major"),
+        ]);
+        if self.is_pre_release() {
+            return (next, 0);
+        }
+        // The index in `next` of the part that a break raises.
+        let breaking = match (major, minor) {
+            (0, 0) => 0,
+            (0, _) => 1,
+            _ => 2,
+        };
+        let suggested = match change {
+            Change::Fix => 0,
+            Change::Addition => breaking.min(1),
+            Change::Break => breaking,
+        };
+        (next, suggested)
+    }
+
     /// Returns whether this is a pre-release, such as `1.0.0-rc.1`.
     pub fn is_pre_release(&self) -> bool {
         !self.pre.is_empty()
@@ -115,6 +168,18 @@ impl fmt::Display for Version {
     }
 }
 
+/// Returns the time in seconds since the Unix epoch.
+///
+/// # Errors
+///
+/// Returns an error if the clock is before 1970.
+pub fn unix_time() -> Result<i64, String> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_secs() as i64)
+}
+
 /// A calendar date, `YYYY-MM-DD`. The field order is the date order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Date {
@@ -151,11 +216,7 @@ impl Date {
 
     /// Returns today's date in UTC.
     pub fn today() -> Self {
-        let seconds = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("the clock is after 1970")
-            .as_secs();
-        Self::of_unix_time(seconds as i64)
+        Self::of_unix_time(unix_time().expect("the clock is after 1970"))
     }
 
     /// Returns the UTC date of a time in seconds since the Unix epoch.
@@ -187,6 +248,32 @@ impl fmt::Display for Date {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggests_the_version_a_change_calls_for() {
+        let suggested = |current: &str, change| {
+            let (next, index) = Version::parse(current).unwrap().next_versions(change);
+            let next: Vec<String> = next
+                .iter()
+                .map(|(version, _)| version.to_string())
+                .collect();
+            (next.join(" "), next[index].clone())
+        };
+        assert_eq!(
+            suggested("0.3.1", Change::Fix),
+            ("0.3.2 0.4.0 1.0.0".to_owned(), "0.3.2".to_owned())
+        );
+        assert_eq!(suggested("0.3.1", Change::Break).1, "0.4.0");
+        assert_eq!(suggested("0.3.1", Change::Addition).1, "0.4.0");
+        assert_eq!(suggested("0.0.2", Change::Break).1, "0.0.3");
+        assert_eq!(suggested("0.0.2", Change::Addition).1, "0.0.3");
+        assert_eq!(suggested("1.2.0", Change::Break).1, "2.0.0");
+        assert_eq!(suggested("1.2.0", Change::Addition).1, "1.3.0");
+        assert_eq!(
+            suggested("1.0.0-rc.1", Change::Break),
+            ("1.0.0 1.0.1 1.1.0 2.0.0".to_owned(), "1.0.0".to_owned())
+        );
+    }
 
     #[test]
     fn versions_order_as_semver() {
