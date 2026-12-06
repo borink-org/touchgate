@@ -108,7 +108,7 @@ jobs:
   # every dependency, so they cannot get the token that signing needs.
   attest:
     name: Attest the binaries
-    needs: [build, checks]
+    needs: [verify, build, checks]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -123,6 +123,15 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/touchgate-*
+      # The provenance names only the commit of `publish` that this workflow
+      # runs from. This attestation names the release commit, which the
+      # install action requires to be the commit it is pinned to. The commit
+      # is a hash that `touchgate verify` checked.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/touchgate-*
+          predicate-type: https://github.com/borink-org/touchgate/release-commit/v1
+          predicate: '{"commit": "${{ needs.verify.outputs.commit }}"}'
 
   # This job runs last, so a tag always names an attested release.
   github-release:
